@@ -339,9 +339,6 @@ msgstr "系统日志"
 msgid "Kernel Log"
 msgstr "内核日志"
 
-msgid "Unified Timeline"
-msgstr "合并时间线"
-
 msgid "App & Crash Logs"
 msgstr "应用与崩溃日志"
 

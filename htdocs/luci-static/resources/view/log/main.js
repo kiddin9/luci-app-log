@@ -41,8 +41,16 @@ const callReadExternalSyslog = rpc.declare({
 const callListLogFiles = rpc.declare({
 	object: 'luci.log',
 	method: 'listLogFiles',
-	expect: { files: [] }
+	expect: { '': {} }
 });
+
+function extractLogFiles(res) {
+	if (Array.isArray(res))
+		return res;
+	if (res && Array.isArray(res.files))
+		return res.files;
+	return [];
+}
 
 const callReadLogFile = rpc.declare({
 	object: 'luci.log',
@@ -711,7 +719,7 @@ return view.extend({
 		this.kernelEntries = normalizeKernelEntries(kernelData.entries || []);
 		if (!this.kernelEntries.length && this.syslogEntries.length)
 			this.kernelEntries = synthesizeKernelFromSyslog(this.syslogEntries, this.sysInfo.boot_time_ms || 0);
-		this.logFiles = Array.isArray(fileList.files) ? fileList.files : [];
+		this.logFiles = extractLogFiles(fileList);
 
 		if (this.logFiles.length > 0)
 			this.state.activeFilePath = this.logFiles[0].path;
@@ -781,7 +789,7 @@ return view.extend({
 	},
 
 	ensureStylesheet() {
-		const ver = '1.0.2';
+		const ver = '1.0.3';
 		const cssHref = L.resource('log/log.css') + '?v=' + ver;
 		let link = document.querySelector('link[data-luci-app-log]');
 		if (!link) {
@@ -799,30 +807,11 @@ return view.extend({
 
 	getActiveSourceDataset() {
 		const tab = this.state.sourceTab;
-		if (tab === 'syslog')
-			return this.syslogEntries;
 		if (tab === 'dmesg')
 			return this.kernelEntries;
 		if (tab === 'files')
 			return this.state.fileEntries;
-
-		// Unified Timeline: merge non-klog-forwarded syslog + authoritative kernel dmesg
-		const merged = [];
-		for (let i = 0; i < this.syslogEntries.length; i++) {
-			if (this.syslogEntries[i].origin !== 'klog-fwd')
-				merged.push(this.syslogEntries[i]);
-		}
-		for (let j = 0; j < this.kernelEntries.length; j++)
-			merged.push(this.kernelEntries[j]);
-
-		merged.sort(function(a, b) {
-			const ta = a.time || 0;
-			const tb = b.time || 0;
-			if (ta !== tb)
-				return ta - tb;
-			return (a.seq || 0) - (b.seq || 0);
-		});
-		return merged;
+		return this.syslogEntries;
 	},
 
 	compileSearchMatcher() {
@@ -940,7 +929,7 @@ return view.extend({
 		};
 	},
 
-	async loadSelectedFile(path) {
+	async loadSelectedFile(path, forceScroll) {
 		if (!path)
 			return;
 		this.state.activeFilePath = path;
@@ -966,7 +955,7 @@ return view.extend({
 		catch (e) {
 			this.state.fileEntries = [];
 		}
-		this.refreshUI(true);
+		this.refreshUI(forceScroll !== false);
 	},
 
 	async refreshLogsFromBackend(isManual) {
@@ -986,16 +975,22 @@ return view.extend({
 		try {
 			if (tab === 'files') {
 				const fl = await callListLogFiles();
-				this.logFiles = Array.isArray(fl.files) ? fl.files : [];
+				this.logFiles = extractLogFiles(fl);
 				if (!this.state.activeFilePath && this.logFiles.length > 0)
 					this.state.activeFilePath = this.logFiles[0].path;
 				if (this.state.activeFilePath)
-					await this.loadSelectedFile(this.state.activeFilePath);
+					await this.loadSelectedFile(this.state.activeFilePath, false);
 			}
 			else if (tab === 'syslog') {
-				const sdata = await this.fetchSyslogData(limit);
+				const [ sdata, fl ] = await Promise.all([
+					this.fetchSyslogData(limit),
+					L.resolveDefault(callListLogFiles(), { files: [] })
+				]);
 				this.syslogEntries = sdata.entries;
 				this.syslogMode = sdata.mode;
+				this.logFiles = extractLogFiles(fl);
+				if (!this.state.activeFilePath && this.logFiles.length > 0)
+					this.state.activeFilePath = this.logFiles[0].path;
 			}
 			else if (tab === 'dmesg') {
 				const kdata = await L.resolveDefault(callGetKernelLog(Number(limit) || 0), { entries: [] });
@@ -1004,17 +999,6 @@ return view.extend({
 					this.kernelEntries = normK;
 				else if (this.syslogEntries.length > 0)
 					this.kernelEntries = synthesizeKernelFromSyslog(this.syslogEntries, this.sysInfo.boot_time_ms || 0);
-			}
-			else {
-				const [ sdata, kdata ] = await Promise.all([
-					this.fetchSyslogData(limit),
-					L.resolveDefault(callGetKernelLog(Number(limit) || 0), { entries: [] })
-				]);
-				this.syslogEntries = sdata.entries;
-				const normK = normalizeKernelEntries(kdata.entries || []);
-				this.kernelEntries = normK.length > 0
-					? normK
-					: synthesizeKernelFromSyslog(this.syslogEntries, this.sysInfo.boot_time_ms || 0);
 			}
 			this.state.lastUpdatedMs = Date.now();
 			this.refreshUI(false);
@@ -1355,11 +1339,6 @@ return view.extend({
 				item.badge.textContent = String(this.kernelEntries.length);
 				item.badge.classList.toggle('is-danger', kernErrCount > 0);
 			}
-			else if (item.id === 'timeline') {
-				item.badge.textContent = String(
-					this.syslogEntries.filter(e => e.origin !== 'klog-fwd').length + this.kernelEntries.length
-				);
-			}
 			else if (item.id === 'files') {
 				item.badge.textContent = String(this.logFiles.length);
 				item.badge.classList.toggle('is-danger', (this.sysInfo.pstore_count || 0) > 0);
@@ -1429,7 +1408,7 @@ return view.extend({
 		this.dom.maskBtn.className = 'll-btn ' + (this.prefs.privacyMask ? 'is-mask-on' : '');
 		this.dom.maskBtn.textContent = this.prefs.privacyMask ? ('🛡️ ' + _('Masking: ON')) : ('🛡️ ' + _('Privacy Mask'));
 		this.dom.termDarkBtn.classList.toggle('is-active', this.prefs.terminalDark);
-		this.dom.timeModeSelect.style.display = (this.state.sourceTab === 'dmesg' || this.state.sourceTab === 'timeline') ? '' : 'none';
+		this.dom.timeModeSelect.style.display = (this.state.sourceTab === 'dmesg') ? '' : 'none';
 
 		this.dom.viewportWrap.classList.toggle('is-terminal-dark', !!this.prefs.terminalDark);
 		vp.classList.toggle('is-wrap', !!this.prefs.wrapLines);
@@ -1458,7 +1437,7 @@ return view.extend({
 			}
 		}
 
-		const showSrcCol = this.state.sourceTab === 'timeline';
+		
 		const maskOn = this.prefs.privacyMask;
 		const hlRe = computed.searchRe;
 		const trNodes = [];
@@ -1473,7 +1452,7 @@ return view.extend({
 				if (crossed) {
 					markInserted = true;
 					trNodes.push(E('tr', { 'class': 'll-mark-row' }, [
-						E('td', { 'colspan': showSrcCol ? '6' : '5' }, [
+						E('td', { 'colspan': '5' }, [
 							'── 📌 ' + _('Debug Mark (%s)').format(this.state.markLabel || formatWallTime(markMs, false, false)) + ' ──'
 						])
 					]));
@@ -1512,11 +1491,6 @@ return view.extend({
 				}
 			}, [
 				E('td', { 'class': 'll-cell ll-col-num' }, [ String(i + 1) ]),
-				showSrcCol ? E('td', { 'class': 'll-cell ll-col-src' }, [
-					E('span', { 'class': 'll-badge-src ' + (entry.origin === 'kernel' ? 'is-kern' : 'is-sys') }, [
-						entry.origin === 'kernel' ? 'KERN' : 'SYS'
-					])
-				]) : '',
 				E('td', { 'class': 'll-cell ll-col-time' }, [ this.formatEntryTimestamp(entry) ]),
 				E('td', { 'class': 'll-cell ll-col-sev' }, [
 					E('span', { 'class': 'll-badge-sev ll-sev-' + entry.severity }, [ sevName ])
@@ -1627,7 +1601,7 @@ return view.extend({
 					if (res && res.ok) {
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Log file cleared.')), 2200, 'info');
 						const fl = await callListLogFiles();
-						this.logFiles = Array.isArray(fl.files) ? fl.files : [];
+						this.logFiles = extractLogFiles(fl);
 						this.sysInfo = await L.resolveDefault(callGetSysInfo(), this.sysInfo);
 						this.state.activeFilePath = this.logFiles[0] ? this.logFiles[0].path : '';
 						this.state.fileEntries = [];
@@ -1734,7 +1708,6 @@ return view.extend({
 		const tabDefs = [
 			{ id: 'syslog', label: _('System Log') },
 			{ id: 'dmesg', label: _('Kernel Log') },
-			{ id: 'timeline', label: _('Unified Timeline') },
 			{ id: 'files', label: _('App & Crash Logs') }
 		];
 		this.dom.tabButtons = tabDefs.map(t => {

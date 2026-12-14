@@ -336,9 +336,6 @@ msgstr ""
 msgid "Kernel Log"
 msgstr ""
 
-msgid "Unified Timeline"
-msgstr ""
-
 msgid "App & Crash Logs"
 msgstr ""
 
