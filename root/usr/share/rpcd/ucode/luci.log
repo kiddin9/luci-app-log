@@ -500,6 +500,7 @@ const methods = {
 		}
 	},
 
+
 	clearLog: {
 		args: { path: '' },
 		call: function(req) {

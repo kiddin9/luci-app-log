@@ -375,7 +375,7 @@ msgstr ""
 msgid "Click to filter severity threshold"
 msgstr ""
 
-msgid "Search keyword or /regex/…"
+msgid "Search keyword or /regex/ (Press \"/\" to focus)…"
 msgstr ""
 
 msgid "Regular Expression Mode"

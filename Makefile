@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Enhanced System & Kernel Log Viewer
-LUCI_DESCRIPTION:=Interactive log viewer and debugger replacing stock status/logs with universal theme-native UI, scenario presets, regex search, app/crash log reader, and privacy masking.
+LUCI_DESCRIPTION:=Interactive log viewer and debugger replacing stock status/logs with scenario presets, regex search, app/crash log reader, and privacy masking.
 LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +ucode +ucode-mod-fs +ucode-mod-uci
 
 
