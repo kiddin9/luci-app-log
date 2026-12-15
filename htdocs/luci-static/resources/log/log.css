@@ -2,6 +2,7 @@
 /* luci-app-log stylesheet - strict html[data-darkmode="true"] dark mode support */
 
 /* Suppress redundant LuCI theme sub-tab bar strictly on admin-status-logs pages (SPA-safe) */
+body[data-page^="admin-status-logs"] #vt-tabs,
 body[data-page^="admin-status-logs"] #tabmenu,
 body[data-page^="admin-status-logs"] .tabmenu,
 body[data-page^="admin-status-logs"] #maincontent > .container > ul.tabs,
@@ -284,7 +285,10 @@ body[data-page^="admin-status-logs"] #maincontent > ul.tabs {
 
 .ll-search-input {
 	flex: 1 1 auto;
-	min-width: 0;
+	width: auto !important;
+	min-width: 0 !important;
+	max-width: none !important;
+	min-height: 0 !important;
 	border: none !important;
 	box-shadow: none !important;
 	background: transparent !important;
@@ -308,7 +312,7 @@ body[data-page^="admin-status-logs"] #maincontent > ul.tabs {
 	border-radius: 0 !important;
 	height: 32px;
 	cursor: pointer;
-	font-family: ui-monospace, SFMono-Regular, system-ui, Menlo, Consolas, monospace;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .ll-inline-toggle:hover {
@@ -509,7 +513,7 @@ body[data-page^="admin-status-logs"] #maincontent > ul.tabs {
 	border-radius: 6px;
 	background: #0f172a;
 	color: #e2e8f0;
-	font-family: ui-monospace, SFMono-Regular, system-ui, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 	font-size: 12px;
 	line-height: 1.5;
 	white-space: pre-wrap;
@@ -560,7 +564,7 @@ body[data-page^="admin-status-logs"] #maincontent > ul.tabs {
 	min-height: 320px;
 	overflow-y: auto;
 	overflow-x: auto;
-	font-family: ui-monospace, SFMono-Regular, system-ui, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 	font-size: 12.5px;
 	line-height: 1.5;
 	background: #ffffff;

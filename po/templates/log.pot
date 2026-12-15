@@ -225,6 +225,9 @@ msgstr ""
 msgid "Cancel"
 msgstr ""
 
+msgid "Buffer: %d KiB"
+msgstr ""
+
 msgid "Save & Apply"
 msgstr ""
 
@@ -319,9 +322,6 @@ msgid "Inspect Crash Log"
 msgstr ""
 
 msgid "Uptime: %s"
-msgstr ""
-
-msgid "Buffer: %d KiB"
 msgstr ""
 
 msgid "File: %s (%s)"

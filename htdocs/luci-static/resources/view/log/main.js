@@ -58,7 +58,6 @@ const callReadLogFile = rpc.declare({
 	expect: { '': {} }
 });
 
-
 const callClearLog = rpc.declare({
 	object: 'luci.log',
 	method: 'clearLog',
@@ -127,6 +126,26 @@ const MONTHS_MAP = {
 	Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
 	Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11
 };
+
+const RE_ANSI_CSI = new RegExp('\\x1b\\[[0-9;]*[A-Za-z]', 'g');
+
+function stripAnsiCodes(str) {
+	if (!str || str.indexOf('\x1b') < 0)
+		return str || '';
+	return str.replace(RE_ANSI_CSI, '');
+}
+
+function utf8ByteLength(str) {
+	if (!str)
+		return 0;
+	if (typeof TextEncoder === 'function') {
+		try {
+			return new TextEncoder().encode(str).length;
+		}
+		catch (e) {}
+	}
+	return unescape(encodeURIComponent(str)).length;
+}
 
 function getScenarios() {
 	return [
@@ -312,10 +331,13 @@ function maskSensitiveText(str) {
 		return '';
 	let out = String(str);
 
-	// 1. Mask MAC addresses while keeping OUI vendor prefix (aa:bb:cc:**:**:**)
+	// 1. Mask credentials embedded in URLs (e.g. https://user:pass@host or socks5://user:pass@ip)
+	out = out.replace(new RegExp('([A-Za-z][A-Za-z0-9+.-]*://)([^/\\s:@]+):([^/\\s@]+)@', 'g'), '$1***:***@');
+
+	// 2. Mask MAC addresses while keeping OUI vendor prefix (aa:bb:cc:**:**:**)
 	out = out.replace(new RegExp('\\b([0-9A-Fa-f]{2}[:-][0-9A-Fa-f]{2}[:-][0-9A-Fa-f]{2})([:-][0-9A-Fa-f]{2}){3}\\b', 'g'), '$1:**:**:**');
 
-	// 2. Mask public IPv4 addresses while preserving private LAN / loopback / documentation addresses
+	// 3. Mask public IPv4 addresses while preserving private LAN / loopback / CGNAT / multicast addresses
 	out = out.replace(new RegExp('\\b(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\b', 'g'), function(full, s1, s2, s3, s4) {
 		const a = parseInt(s1, 10), b = parseInt(s2, 10), c = parseInt(s3, 10), d = parseInt(s4, 10);
 		if (a > 255 || b > 255 || c > 255 || d > 255)
@@ -325,18 +347,22 @@ function maskSensitiveText(str) {
 		return s1 + '.' + s2 + '.*.*';
 	});
 
-	// 3. Mask global unicast IPv6 addresses (2xxx: / 3xxx:), keep fe80:: / fd00:: / ::1
-	out = out.replace(new RegExp('\\b([23][0-9a-fA-F]{3}):([0-9a-fA-F]{0,4}:){2,6}[0-9a-fA-F]{1,4}\\b', 'g'), '$1:****:****::****');
+	// 4. Mask global unicast IPv6 addresses & DHCPv6-PD prefixes (2xxx: / 3xxx:, including compressed 240e::1 and trailing ::/60), keep fe80:: / fd00:: / ::1
+	out = out.replace(new RegExp('\\b([23][0-9a-fA-F]{3}):([0-9a-fA-F:]{1,35})', 'g'), function(full, prefix, rest) {
+		if (rest.indexOf(':') < 0 && rest.length > 4)
+			return full;
+		return prefix + ':****::****';
+	});
 
-	// 4. Mask common credential key=value patterns in logs
-	out = out.replace(new RegExp('(\\b(?:password|passwd|secret|token|api_key|apikey|auth_key)\\s*[=:]\\s*)([^\\s,;\\"\']+)', 'gi'), '$1******');
+	// 5. Mask Bearer tokens and common credential key=value patterns in logs
+	out = out.replace(new RegExp('(\\bBearer\\s+)[A-Za-z0-9._~+/=-]{8,}', 'gi'), '$1******');
+	out = out.replace(new RegExp('(\\b(?:password|passwd|pppoe_passwd|secret|token|api_key|apikey|auth_key|access_key|private_key|preshared_key)\\s*[=:]\\s*)(?:"[^"]*"|\'[^\']*\'|[^\\s,;\\"\']+)', 'gi'), '$1******');
 
 	return out;
 }
 
 function splitTagAndBody(rawMsg, fallbackTag) {
 	const msg = String(rawMsg || '');
-	// Match standard syslog tag[pid]: body or tag: body
 	const m = msg.match(new RegExp('^([A-Za-z0-9_./+-]{1,48})(?:\\[(\\d+)\\])?:\\s+(.*)$', 's'));
 	if (m) {
 		return {
@@ -364,7 +390,8 @@ function normalizeUbusSyslog(list) {
 		const sev = pri & 7;
 		const fac = pri >> 3;
 		const isKlog = item.source === 0 || fac === 0;
-		const parsed = splitTagAndBody(item.msg, isKlog ? 'kernel' : FACILITIES[fac] || 'system');
+		const cleanMsg = stripAnsiCodes(item.msg);
+		const parsed = splitTagAndBody(cleanMsg, isKlog ? 'kernel' : FACILITIES[fac] || 'system');
 		const timeMs = typeof item.time === 'number' ? item.time : null;
 		const facName = FACILITIES[fac] || ('fac' + fac);
 		const sevName = (SEVERITY_NAMES[sev] || 'INFO').toLowerCase();
@@ -381,14 +408,14 @@ function normalizeUbusSyslog(list) {
 			tag: parsed.tag,
 			pid: parsed.pid,
 			body: parsed.body,
-			raw: formatWallTime(timeMs, true, false) + ' ' + facName + '.' + sevName + ' ' + item.msg
+			raw: formatWallTime(timeMs, true, false) + ' ' + facName + '.' + sevName + ' ' + cleanMsg
 		});
 	}
 	return out;
 }
 
 function splitKernelTagAndBody(rawMsg, fallbackTag) {
-	const msg = String(rawMsg || '');
+	const msg = String(rawMsg || '').replace(new RegExp('^\\[\\s*[TC]\\d+\\s*\\]\\s*'), '');
 	const std = msg.match(new RegExp('^([A-Za-z0-9_./+-]{2,36})(?:\\[(\\d+)\\])?:\\s+(.*)$', 's'));
 	if (std)
 		return { tag: std[1], pid: std[2] || '', body: std[3] };
@@ -402,7 +429,7 @@ function synthesizeKernelFromSyslog(syslogEntries, bootTimeMs) {
 	if (!Array.isArray(syslogEntries))
 		return [];
 	const out = [];
-	const reKtime = new RegExp('^\\[\\s*(\\d+(?:\\.\\d+)?)\\]\\s*(.*)$', 's');
+	const reKtime = new RegExp('^\\[\\s*(\\d+(?:\\.\\d+)?)\\]\\s*(?:\\[\\s*[TC]\\d+\\s*\\]\\s*)?(.*)$', 's');
 	for (let i = 0; i < syslogEntries.length; i++) {
 		const s = syslogEntries[i];
 		if (s.origin !== 'klog-fwd')
@@ -444,7 +471,8 @@ function normalizeKernelEntries(entries) {
 			continue;
 		const sev = typeof item.severity === 'number' ? (item.severity & 7) : 6;
 		const fac = typeof item.facility === 'number' ? item.facility : 0;
-		const parsed = splitKernelTagAndBody(item.msg, fac === 0 ? 'kernel' : 'procd');
+		const cleanMsg = stripAnsiCodes(item.msg);
+		const parsed = splitKernelTagAndBody(cleanMsg, fac === 0 ? 'kernel' : 'procd');
 		const kprefix = item.ktime != null ? ('[' + item.ktime.toFixed(6) + '] ') : '';
 
 		out.push({
@@ -459,33 +487,47 @@ function normalizeKernelEntries(entries) {
 			tag: parsed.tag,
 			pid: parsed.pid,
 			body: parsed.body,
-			raw: kprefix + item.msg
+			raw: kprefix + cleanMsg
 		});
 	}
 	return out;
 }
 
-function parsePlainLogLines(content, originName) {
+function parsePlainLogLines(content, originName, startOffset, bootTimeMs) {
 	if (!content)
 		return [];
-	const lines = String(content).split('\n');
+	const rawLines = String(content).split('\n');
 	const out = [];
-	const nowYear = new Date().getFullYear();
+	const nowMs = Date.now();
+	const nowYear = new Date(nowMs).getFullYear();
+	let cumOffset = Number(startOffset) > 0 ? Number(startOffset) : 0;
 
 	const reLogread = new RegExp('^[A-Z][a-z]{2}\\s+([A-Z][a-z]{2})\\s+(\\d{1,2})\\s+(\\d{2}):(\\d{2}):(\\d{2})\\s+(\\d{4})\\s+([a-z0-9]+)\\.([a-z]+)\\s+(.*)$');
+	const reSingBox = new RegExp('^[+-]\\d{4}\\s+(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})\\s+(\\d{2}):(\\d{2}):(\\d{2})\\s+([A-Za-z]+)\\s+(.*)$');
+	const reLogrus = new RegExp('^time="(\\d{4})-(\\d{2})-(\\d{2})[T\\s](\\d{2}):(\\d{2}):(\\d{2})[^"]*"\\s+level=([A-Za-z]+)\\s+msg="(.*)"\\s*$');
 	const reIso = new RegExp('^\\[?(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})[T\\s](\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,6}))?(?:Z|[+-]\\d{2}:?\\d{2})?\\]?:?\\s+(.*)$');
 	const reRfc3164 = new RegExp('^([A-Z][a-z]{2})\\s+(\\d{1,2})\\s+(\\d{2}):(\\d{2}):(\\d{2})\\s+([^\\s]+)\\s+(.*)$');
+	const reKmsg = new RegExp('^(?:<(\\d+)>)?\\[\\s*(\\d+\\.\\d+)\\]\\s*(?:\\[\\s*[TC]\\d+\\s*\\]\\s*)?(.*)$');
 
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (!line || !line.trim())
+	for (let i = 0; i < rawLines.length; i++) {
+		const rawLine = rawLines[i];
+		const lineBytes = utf8ByteLength(rawLine) + 1;
+		const linePos = cumOffset + lineBytes;
+		cumOffset = linePos;
+
+		if (!rawLine)
+			continue;
+		const line = stripAnsiCodes(rawLine.replace(/\r$/, ''));
+		if (!line.trim())
 			continue;
 
 		let timeMs = null;
+		let ktime = null;
 		let fac = 1;
 		let facName = 'file';
 		let sev = 6;
 		let rest = line;
+		let isKernLine = false;
 
 		let m = line.match(reLogread);
 		if (m) {
@@ -495,6 +537,24 @@ function parsePlainLogLines(content, originName) {
 			fac = FACILITY_BY_NAME[facName] != null ? FACILITY_BY_NAME[facName] : 1;
 			sev = SEVERITY_BY_NAME[m[8].toLowerCase()] != null ? SEVERITY_BY_NAME[m[8].toLowerCase()] : 6;
 			rest = m[9];
+		}
+		else if ((m = line.match(reSingBox))) {
+			timeMs = new Date(
+				parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+				parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)
+			).getTime();
+			const slv = m[7].toLowerCase();
+			sev = SEVERITY_BY_NAME[slv] != null ? SEVERITY_BY_NAME[slv] : detectHeuristicSeverity(m[7] + ' ' + m[8]);
+			rest = m[8];
+		}
+		else if ((m = line.match(reLogrus))) {
+			timeMs = new Date(
+				parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+				parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)
+			).getTime();
+			const llv = m[7].toLowerCase();
+			sev = SEVERITY_BY_NAME[llv] != null ? SEVERITY_BY_NAME[llv] : detectHeuristicSeverity(m[7] + ' ' + m[8]);
+			rest = m[8];
 		}
 		else if ((m = line.match(reIso))) {
 			timeMs = new Date(
@@ -507,21 +567,48 @@ function parsePlainLogLines(content, originName) {
 		}
 		else if ((m = line.match(reRfc3164))) {
 			const mon2 = MONTHS_MAP[m[1]] != null ? MONTHS_MAP[m[1]] : 0;
-			timeMs = new Date(nowYear, mon2, parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10), parseInt(m[5], 10)).getTime();
+			let yr = nowYear;
+			let candidateMs = new Date(yr, mon2, parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10), parseInt(m[5], 10)).getTime();
+			// Handle Dec -> Jan year rollover on yearless syslog lines
+			if (candidateMs > nowMs + 86400000)
+				candidateMs = new Date(yr - 1, mon2, parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10), parseInt(m[5], 10)).getTime();
+			timeMs = candidateMs;
 			rest = m[7];
 			sev = detectHeuristicSeverity(rest);
+		}
+		else if ((m = line.match(reKmsg))) {
+			isKernLine = true;
+			fac = 0;
+			facName = 'kern';
+			ktime = parseFloat(m[2]);
+			rest = m[3];
+			if (m[1] != null && m[1] !== '') {
+				const pri = parseInt(m[1], 10);
+				sev = pri & 7;
+			}
+			else {
+				sev = detectHeuristicSeverity(rest);
+			}
+			if (bootTimeMs && bootTimeMs > 0 && originName !== 'pstore')
+				timeMs = Math.round(bootTimeMs + ktime * 1000);
 		}
 		else {
 			sev = detectHeuristicSeverity(line);
 		}
 
-		const parsed = splitTagAndBody(rest, originName || 'app');
+		if (timeMs != null && isNaN(timeMs))
+			timeMs = null;
+
+		const parsed = isKernLine
+			? splitKernelTagAndBody(rest, originName || 'kernel')
+			: splitTagAndBody(rest, originName || 'app');
+
 		out.push({
-			uid: 'file-' + i,
-			seq: i + 1,
-			origin: 'file',
+			uid: 'file-' + linePos + '-' + i,
+			seq: linePos,
+			origin: isKernLine ? 'kernel' : 'file',
 			time: timeMs,
-			ktime: null,
+			ktime: ktime,
 			facility: fac,
 			facilityName: facName,
 			severity: sev,
@@ -663,8 +750,12 @@ return view.extend({
 
 		try {
 			const ext = await callReadExternalSyslog(524288);
-			if (ext && ext.content)
-				return { mode: ext.source_type || 'logread', entries: parsePlainLogLines(ext.content, 'syslog') };
+			if (ext && ext.content) {
+				return {
+					mode: ext.source_type || 'logread',
+					entries: parsePlainLogLines(ext.content, 'syslog', ext.start_offset || 0, this.sysInfo && this.sysInfo.boot_time_ms)
+				};
+			}
 		}
 		catch (e) {}
 
@@ -673,6 +764,7 @@ return view.extend({
 
 	async load() {
 		this.prefs = this.loadPrefs();
+		this._fileReqSeq = 0;
 		const reqPath = (L.env && Array.isArray(L.env.requestpath)) ? L.env.requestpath : [];
 		const lastSeg = reqPath[reqPath.length - 1] || '';
 
@@ -732,7 +824,7 @@ return view.extend({
 				const keys = [];
 				for (let i = 0; i < window.sessionStorage.length; i++) {
 					const k = window.sessionStorage.key(i);
-					if (k && (k.indexOf('menu') >= 0 || k.indexOf('luci') >= 0 || k.indexOf('aurora') >= 0))
+					if (k && (k.indexOf('menu') >= 0 || k.indexOf('luci') >= 0 || k.indexOf('vantage') >= 0 || k.indexOf('aurora') >= 0))
 						keys.push(k);
 				}
 				keys.forEach(function(k) { window.sessionStorage.removeItem(k); });
@@ -745,15 +837,22 @@ return view.extend({
 		const rootEl = this.dom && this.dom.root;
 		let foundLegacy = false;
 
+		const vtTabs = (typeof document.getElementById === 'function') ? document.getElementById('vt-tabs') : null;
+		if (vtTabs && (!rootEl || typeof rootEl.contains !== 'function' || !rootEl.contains(vtTabs))) {
+			if (!vtTabs.hidden || (vtTabs.children && vtTabs.children.length > 0))
+				foundLegacy = true;
+			vtTabs.hidden = true;
+			vtTabs.style.display = 'none';
+		}
+
 		const directBars = document.querySelectorAll('#tabmenu, .tabmenu, #maincontent > ul.tabs, #maincontent > .container > ul.tabs');
 		directBars.forEach(function(el) {
-			if (!rootEl || !rootEl.contains(el))
+			if (!rootEl || typeof rootEl.contains !== 'function' || !rootEl.contains(el))
 				el.style.display = 'none';
 		});
 
-		// Universal geometric detector for modern Tailwind/SPA themes (e.g. luci-theme-aurora / shadcn / footstrap)
 		const mainArea = document.querySelector('#maincontent') || document.querySelector('main');
-		if (mainArea && rootEl && typeof mainArea.querySelectorAll === 'function') {
+		if (mainArea && rootEl && typeof rootEl.contains === 'function' && typeof mainArea.querySelectorAll === 'function') {
 			const links = mainArea.querySelectorAll('a[href*="/status/logs/"]');
 			links.forEach(function(a) {
 				if (rootEl.contains(a))
@@ -797,7 +896,7 @@ return view.extend({
 	},
 
 	ensureStylesheet() {
-		const ver = '1.0.7';
+		const ver = '1.0.8';
 		const cssHref = L.resource('log/log.css') + '?v=' + ver;
 		let link = document.querySelector('link[data-luci-app-log]');
 		if (!link) {
@@ -823,7 +922,8 @@ return view.extend({
 		const approxRouterNow = Date.now() + (this.clockOffsetMs || 0);
 		if (Array.isArray(rawList) && rawList.length > 0) {
 			const last = rawList[rawList.length - 1];
-			if (last && last.time && last.time > approxRouterNow)
+			// Guard against bogus far-future timestamps in malformed custom files
+			if (last && last.time && last.time > approxRouterNow && last.time <= approxRouterNow + 86400000)
 				return last.time;
 		}
 		return approxRouterNow;
@@ -843,6 +943,7 @@ return view.extend({
 			kernSeq: lastKern ? lastKern.seq : -1,
 			kernKtime: (lastKern && lastKern.ktime != null) ? lastKern.ktime : -1,
 			filePath: this.state.activeFilePath || '',
+			fileSize: (this.state.activeFileMeta && this.state.activeFileMeta.size) || 0,
 			fileSeq: lastFile ? lastFile.seq : 0
 		};
 	},
@@ -857,13 +958,14 @@ return view.extend({
 		const lastFile = this.state.fileEntries.length ? this.state.fileEntries[this.state.fileEntries.length - 1] : null;
 
 		this.state.markAnchor = {
-			label: formatWallTime(refTime, false, false),
+			label: entry.time ? formatWallTime(refTime, false, false) : (entry.ktime != null ? ('+' + entry.ktime.toFixed(3) + 's') : ('#' + entry.seq)),
 			timeMs: refTime,
 			sysMode: this.syslogMode || 'ubus',
 			sysSeq: tab === 'syslog' ? (entry.seq - 1) : (lastSys ? lastSys.seq : -1),
 			kernSeq: tab === 'dmesg' ? (entry.seq - 1) : (lastKern ? lastKern.seq : -1),
 			kernKtime: (tab === 'dmesg' && entry.ktime != null) ? (entry.ktime - 0.0000005) : ((lastKern && lastKern.ktime != null) ? lastKern.ktime : -1),
 			filePath: this.state.activeFilePath || '',
+			fileSize: (this.state.activeFileMeta && this.state.activeFileMeta.size) || 0,
 			fileSeq: tab === 'files' ? Math.max(0, entry.seq - 1) : (lastFile ? lastFile.seq : 0)
 		};
 	},
@@ -874,13 +976,20 @@ return view.extend({
 	},
 
 	isEntryAfterBookmark(item) {
+		if (!item)
+			return false;
 		const anchor = this.state.markAnchor;
 		if (!anchor)
 			return true;
 		const tab = this.state.sourceTab;
 		if (tab === 'syslog') {
-			if (anchor.sysSeq >= 0)
+			if (anchor.sysSeq >= 0) {
+				// If logd restarted and ring buffer sequence reset smaller than anchor, show new entries
+				const lastSys = this.syslogEntries.length ? this.syslogEntries[this.syslogEntries.length - 1] : null;
+				if (lastSys && lastSys.seq < anchor.sysSeq)
+					return true;
 				return item.seq > anchor.sysSeq;
+			}
 			return true;
 		}
 		if (tab === 'dmesg') {
@@ -892,8 +1001,9 @@ return view.extend({
 		}
 		if (tab === 'files') {
 			if (anchor.filePath && this.state.activeFilePath === anchor.filePath) {
-				// If file was truncated/rotated smaller than previous anchor, show new lines
-				if (this.state.fileEntries.length < anchor.fileSeq)
+				const curSize = (this.state.activeFileMeta && this.state.activeFileMeta.size) || 0;
+				// If file was truncated/rotated smaller than previous byte size, show post-rotation lines
+				if (anchor.fileSize > 0 && curSize > 0 && curSize < anchor.fileSize)
 					return true;
 				return item.seq > anchor.fileSeq;
 			}
@@ -1005,7 +1115,9 @@ return view.extend({
 			for (let i = 0; i < filtered.length; i++) {
 				const cur = filtered[i];
 				const prev = folded.length > 0 ? folded[folded.length - 1] : null;
-				if (prev && prev.tag === cur.tag && prev.severity === cur.severity && prev.body === cur.body) {
+				// Never fold a post-bookmark entry into a pre-bookmark entry across the bookmark divider
+				const sameMarkSide = !hasMark || !prev || (this.isEntryAfterBookmark(prev) === this.isEntryAfterBookmark(cur));
+				if (prev && sameMarkSide && prev.tag === cur.tag && prev.severity === cur.severity && prev.body === cur.body) {
 					prev._repeatCount = (prev._repeatCount || 1) + 1;
 					prev._lastTime = cur.time;
 				}
@@ -1036,19 +1148,31 @@ return view.extend({
 	async loadSelectedFile(path, forceScroll) {
 		if (!path)
 			return;
+		const reqId = (this._fileReqSeq = (this._fileReqSeq || 0) + 1);
 		this.state.activeFilePath = path;
 		const meta = this.logFiles.find(f => f.path === path) || null;
 		this.state.activeFileMeta = meta;
 		try {
 			const res = await callReadLogFile(path, 393216);
+			if (reqId !== this._fileReqSeq || this.state.activeFilePath !== path)
+				return;
 			if (res && !res.error) {
+				const isPstore = !!(meta && meta.is_pstore);
 				this.state.activeFileMeta = Object.assign({}, meta || {}, {
 					size: res.size,
+					start_offset: res.start_offset || 0,
 					mtime: res.mtime,
 					truncated: res.truncated
 				});
-				const label = meta ? meta.name.replace(new RegExp('\\.log.*$', 'i'), '') : 'file';
-				this.state.fileEntries = parsePlainLogLines(res.content || '', label);
+				const label = isPstore
+					? 'pstore'
+					: (meta ? meta.name.replace(new RegExp('\\.log.*$', 'i'), '') : 'file');
+				this.state.fileEntries = parsePlainLogLines(
+					res.content || '',
+					label,
+					res.start_offset || 0,
+					this.sysInfo && this.sysInfo.boot_time_ms
+				);
 			}
 			else {
 				this.state.fileEntries = [];
@@ -1057,6 +1181,8 @@ return view.extend({
 			}
 		}
 		catch (e) {
+			if (reqId !== this._fileReqSeq)
+				return;
 			this.state.fileEntries = [];
 		}
 		this.refreshUI(forceScroll !== false);
@@ -1065,13 +1191,18 @@ return view.extend({
 	async refreshLogsFromBackend(isManual) {
 		if (this.state.isPaused && !isManual)
 			return;
-		if (this._fetching)
+		if (this._fetching) {
+			if (isManual)
+				this._pendingManualRefresh = true;
 			return;
+		}
 
 		// Protect active user mouse text selection inside log viewport during background poll
 		if (!isManual && this.dom && this.dom.viewport) {
 			const sel = window.getSelection ? window.getSelection() : null;
-			if (sel && !sel.isCollapsed && sel.anchorNode && this.dom.viewport.contains(sel.anchorNode))
+			if (sel && !sel.isCollapsed && sel.anchorNode &&
+			    typeof this.dom.viewport.contains === 'function' &&
+			    this.dom.viewport.contains(sel.anchorNode))
 				return;
 		}
 
@@ -1083,13 +1214,17 @@ return view.extend({
 			if (tab === 'files') {
 				const fl = await L.resolveDefault(callListLogFiles(), { files: [] });
 				this.logFiles = extractLogFiles(fl);
+				if (this.state.activeFilePath && !this.logFiles.some(f => f.path === this.state.activeFilePath))
+					this.state.activeFilePath = this.logFiles[0] ? this.logFiles[0].path : '';
 				if (!this.state.activeFilePath && this.logFiles.length > 0)
 					this.state.activeFilePath = this.logFiles[0].path;
 				this.state.lastUpdatedMs = Date.now();
 				if (this.state.activeFilePath)
 					await this.loadSelectedFile(this.state.activeFilePath, false);
-				else
+				else {
+					this.state.fileEntries = [];
 					this.refreshUI(false);
+				}
 				return;
 			}
 			else if (tab === 'syslog') {
@@ -1117,6 +1252,10 @@ return view.extend({
 		catch (e) {}
 		finally {
 			this._fetching = false;
+			if (this._pendingManualRefresh) {
+				this._pendingManualRefresh = false;
+				this.refreshLogsFromBackend(true);
+			}
 		}
 	},
 
@@ -1152,7 +1291,6 @@ return view.extend({
 			return;
 		}
 
-		const canWrite = L.hasViewPermission() !== false;
 		const maskedRaw = this.prefs.privacyMask ? maskSensitiveText(entry.raw) : entry.raw;
 		const diag = this.findDiagnosticForEntry(entry);
 		const sevLabel = SEVERITY_NAMES[entry.severity] || 'INFO';
@@ -1196,10 +1334,9 @@ return view.extend({
 							this.refreshUI(true);
 						}
 					}, [ _('Exclude Module') ]) : '',
-					entry.time ? E('button', {
+					entry.seq != null ? E('button', {
 						'type': 'button',
 						'class': 'll-btn',
-						'disabled': !canWrite && false ? 'disabled' : null,
 						'click': () => {
 							this.setBookmarkFromEntry(entry);
 							this.state.sinceMarkOnly = true;
@@ -1230,8 +1367,15 @@ return view.extend({
 		dom.content(this.dom.inspectorHost, [ node ]);
 	},
 
-	openSettingsModal() {
+	async openSettingsModal() {
 		const canWrite = L.hasViewPermission() !== false;
+		try {
+			if (typeof uci.unload === 'function')
+				uci.unload('system');
+			await L.resolveDefault(uci.load('system'), null);
+		}
+		catch (e) {}
+
 		const sections = uci.sections('system', 'system');
 		const sid = sections && sections[0] ? sections[0]['.name'] : null;
 
@@ -1357,21 +1501,34 @@ return view.extend({
 						'disabled': !canWrite ? 'disabled' : null,
 						'click': async () => {
 							const sz = parseInt(inputSize.value, 10);
-							if (!isNaN(sz) && sz >= 16 && sz <= 16384)
-								uci.set('system', sid, 'log_size', String(sz));
+							if (isNaN(sz) || sz < 16 || sz > 16384) {
+								inputSize.focus();
+								return;
+							}
+							const lf = inputFile.value.trim();
+							if (lf && (lf.charAt(0) !== '/' || lf.indexOf('/../') >= 0 || lf.slice(-3) === '/..')) {
+								inputFile.focus();
+								return;
+							}
+							const rip = inputIp.value.trim();
+							const rport = parseInt(inputPort.value.trim() || '514', 10);
+							if (rip && (isNaN(rport) || rport < 1 || rport > 65535)) {
+								inputPort.focus();
+								return;
+							}
+
+							uci.set('system', sid, 'log_size', String(sz));
 							uci.set('system', sid, 'conloglevel', selectCon.value);
 							uci.set('system', sid, 'cronloglevel', selectCron.value);
 
-							const lf = inputFile.value.trim();
 							if (lf)
 								uci.set('system', sid, 'log_file', lf);
 							else
 								uci.unset('system', sid, 'log_file');
 
-							const rip = inputIp.value.trim();
 							if (rip) {
 								uci.set('system', sid, 'log_ip', rip);
-								uci.set('system', sid, 'log_port', inputPort.value.trim() || '514');
+								uci.set('system', sid, 'log_port', String(rport));
 								uci.set('system', sid, 'log_proto', selectProto.value);
 							}
 							else {
@@ -1382,6 +1539,8 @@ return view.extend({
 							ui.hideModal();
 							await ui.changes.apply(true);
 							this.sysInfo = await L.resolveDefault(callGetSysInfo(), this.sysInfo);
+							if (this.dom && this.dom.bufferPill)
+								this.dom.bufferPill.textContent = _('Buffer: %d KiB').format(this.sysInfo.log_size || 64);
 							this.refreshUI(true);
 						}
 					}, [ _('Save & Apply') ])
@@ -1427,6 +1586,15 @@ return view.extend({
 
 		const fname = (asDiagnosticBundle ? 'diag-report-' : ('openwrt-' + this.state.sourceTab + '-')) + tsNow + '.log';
 		downloadBlobFile(fname, lines.join('\n') + '\n', 'text/plain;charset=utf-8');
+	},
+
+	scheduleFilterRefresh() {
+		if (this._filterTimer)
+			clearTimeout(this._filterTimer);
+		this._filterTimer = setTimeout(() => {
+			this._filterTimer = null;
+			this.refreshUI(true);
+		}, 100);
 	},
 
 	refreshUI(forceScrollAnchor) {
@@ -1552,7 +1720,6 @@ return view.extend({
 			}
 		}
 
-		
 		const maskOn = this.prefs.privacyMask;
 		const hlRe = computed.searchRe;
 		const trNodes = [];
@@ -1781,6 +1948,10 @@ return view.extend({
 
 	cleanupDetachedView() {
 		this.stopLivePolling();
+		if (this._filterTimer) {
+			clearTimeout(this._filterTimer);
+			this._filterTimer = null;
+		}
 		if (this._keyHandler) {
 			window.removeEventListener('keydown', this._keyHandler);
 			this._keyHandler = null;
@@ -1820,6 +1991,7 @@ return view.extend({
 	},
 
 	render() {
+		this.cleanupDetachedView();
 		this.ensureStylesheet();
 		this.dom = {};
 
@@ -1843,17 +2015,19 @@ return view.extend({
 					if (pfile)
 						this.loadSelectedFile(pfile.path);
 					else
-						this.refreshUI(true);
+						this.refreshLogsFromBackend(true);
 				}
 			}, [ _('Inspect Crash Log') ])
 		]) : '';
+
+		this.dom.bufferPill = E('span', { 'class': 'll-meta-pill' }, [ _('Buffer: %d KiB').format(this.sysInfo.log_size || 64) ]);
 
 		// Header & System KPI Meta
 		const headerEl = E('div', { 'class': 'll-header' }, [
 			E('div', { 'class': 'll-title-wrap' }, [
 				E('div', { 'class': 'll-meta-pills' }, [
 					E('span', { 'class': 'll-meta-pill' }, [ _('Uptime: %s').format(formatUptime(this.sysInfo.uptime_sec)) ]),
-					E('span', { 'class': 'll-meta-pill' }, [ _('Buffer: %d KiB').format(this.sysInfo.log_size || 64) ]),
+					this.dom.bufferPill,
 					this.sysInfo.log_file_exists ? E('span', { 'class': 'll-meta-pill' }, [
 						_('File: %s (%s)').format(this.sysInfo.log_file, formatBytes(this.sysInfo.log_file_size))
 					]) : ''
@@ -1896,11 +2070,14 @@ return view.extend({
 					this.state.sourceTab = t.id;
 					this.state.tagFilter = '';
 					this.state.selectedUid = null;
-					if (t.id === 'files' && this.state.activeFilePath && !this.state.fileEntries.length) {
-						this.loadSelectedFile(this.state.activeFilePath);
+					this.state.userScrolledAway = false;
+					if (t.id === 'files') {
+						this.refreshUI(true);
+						this.refreshLogsFromBackend(true);
 						return;
 					}
 					this.refreshUI(true);
+					this.refreshLogsFromBackend(true);
 				}
 			}, [ E('span', {}, [ t.label ]), badge ]);
 			return { id: t.id, btn, badge };
@@ -1972,9 +2149,15 @@ return view.extend({
 			'type': 'text',
 			'class': 'll-search-input',
 			'placeholder': _('Search keyword or /regex/ (Press "/" to focus)…'),
-			'input': () => {
+			'input': (ev) => {
 				this.state.searchQuery = this.dom.searchInput.value;
-				this.refreshUI(true);
+				if (ev && ev.isComposing)
+					return;
+				this.scheduleFilterRefresh();
+			},
+			'compositionend': () => {
+				this.state.searchQuery = this.dom.searchInput.value;
+				this.scheduleFilterRefresh();
 			}
 		});
 
@@ -2008,9 +2191,15 @@ return view.extend({
 			'type': 'text',
 			'class': 'll-search-input',
 			'placeholder': _('Exclude noise (e.g. arp|DHCPREQUEST)…'),
-			'input': () => {
+			'input': (ev) => {
 				this.state.excludeQuery = this.dom.excludeInput.value;
-				this.refreshUI(true);
+				if (ev && ev.isComposing)
+					return;
+				this.scheduleFilterRefresh();
+			},
+			'compositionend': () => {
+				this.state.excludeQuery = this.dom.excludeInput.value;
+				this.scheduleFilterRefresh();
 			}
 		});
 
@@ -2063,6 +2252,10 @@ return view.extend({
 			'type': 'button',
 			'class': 'll-btn',
 			'click': () => {
+				if (this._filterTimer) {
+					clearTimeout(this._filterTimer);
+					this._filterTimer = null;
+				}
 				this.state.scenario = 'all';
 				this.state.maxSeverity = 7;
 				this.state.searchQuery = '';
@@ -2155,7 +2348,6 @@ return view.extend({
 				this.refreshUI(false);
 			}
 		}, [ '× ' + _('Clear Mark') ]);
-
 
 		this.dom.foldBtn = E('button', {
 			'type': 'button',
@@ -2354,19 +2546,29 @@ return view.extend({
 			this.dom.viewportWrap
 		]);
 
-		// Keyboard shortcuts: '/' focuses search, 'Escape' closes inspector or blurs search
+		// Keyboard shortcuts: '/' focuses search (when not bound to theme global palette), 'Escape' clears search or closes inspector
 		this._keyHandler = (ev) => {
 			if (!document.body.contains(this.dom.root))
 				return;
+			if (document.body.classList && document.body.classList.contains('modal-overlay-active'))
+				return;
+			if (typeof document.querySelector === 'function' && document.querySelector('.vt-pal-overlay'))
+				return;
+
 			const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
 			const inInput = (tag === 'input' || tag === 'textarea' || tag === 'select' || (ev.target && ev.target.isContentEditable));
-			if (ev.key === '/' && !inInput && !ev.ctrlKey && !ev.metaKey) {
+			const hasThemeSlashPalette = (typeof document.getElementById === 'function' && !!document.getElementById('vt-search-btn'));
+			if (ev.key === '/' && !hasThemeSlashPalette && !inInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
 				ev.preventDefault();
 				this.dom.searchInput.focus();
 				this.dom.searchInput.select();
 			}
 			else if (ev.key === 'Escape') {
 				if (inInput && ev.target === this.dom.searchInput && this.dom.searchInput.value) {
+					if (this._filterTimer) {
+						clearTimeout(this._filterTimer);
+						this._filterTimer = null;
+					}
 					this.dom.searchInput.value = '';
 					this.state.searchQuery = '';
 					this.refreshUI(true);

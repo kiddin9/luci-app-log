@@ -228,6 +228,9 @@ msgstr "清空内存缓冲"
 msgid "Cancel"
 msgstr "取消"
 
+msgid "Buffer: %d KiB"
+msgstr "缓冲区：%d KiB"
+
 msgid "Save & Apply"
 msgstr "保存并应用"
 
@@ -323,9 +326,6 @@ msgstr "立即查看崩溃日志"
 
 msgid "Uptime: %s"
 msgstr "已运行：%s"
-
-msgid "Buffer: %d KiB"
-msgstr "缓冲区：%d KiB"
 
 msgid "File: %s (%s)"
 msgstr "文件：%s (%s)"
